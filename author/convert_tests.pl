@@ -63,13 +63,13 @@ for my $file (sort @test_files) {
         <$fh>;
     };
 
-    # monkey patch
-    # examples.json
-    $json_text =~ s/\["q", "9"\]/\["q", {"__type": "string", "value": "9"}\]/;
-    
-    my $data;
+#    # monkey patch
+#    # examples.json
+#    $json_text =~ s/\["q", "9"\]/\["q", {"__type": "string", "value": "9"}\]/;
+
+    my ($data, $data_types);
     eval {
-        $data = $json->decode($json_text);
+        $data = $json->decode($json_text, $data_types);
     };
     if ($@) {
         warn "Failed to parse $file: $@\n";
@@ -85,7 +85,9 @@ for my $file (sort @test_files) {
     }
     my @valid_tests;
     
-    for my $test (@$data) {
+    for my $i (0 .. $#$data) {
+        my $test = $data->[$i];
+        my $test_types = ref($data_types) ? $data_types->[$i] : undef;
         next unless ref($test) eq 'HASH';
         
         # Check required fields
@@ -100,6 +102,8 @@ for my $file (sort @test_files) {
             next;
         }
         
+        # Attach JSON type info for the test so generators can consult it
+        $test->{__json_type} = $test_types if defined $test_types;
         push @valid_tests, $test;
         $total_tests++;
     }
@@ -242,7 +246,7 @@ sub process_test_input {
 sub generate_encode_test {
     my ($fh, $name, $test, $header_type) = @_;
 
-    my $expected_code = generate_expected_structure($test->{expected}, $header_type);
+    my $expected_code = generate_expected_structure($test->{expected}, $header_type, $test->{__json_type}->{expected} // undef);
     my $canonical = B::perlstring($test->{canonical}[0]);
 
     print $fh <<"CODE";
@@ -271,7 +275,7 @@ CODE
 sub generate_failed_encode_test {
     my ($fh, $name, $test, $header_type) = @_;
 
-    my $expected_code = generate_expected_structure($test->{expected}, $header_type);
+    my $expected_code = generate_expected_structure($test->{expected}, $header_type, $test->{__json_type}->{expected} // undef);
 
     print $fh <<"CODE";
 {
@@ -328,7 +332,7 @@ sub generate_normal_test {
     my ($fh, $name, $input_code, $test, $header_type) = @_;
     
     # Decode test
-    my $expected_code = generate_expected_structure($test->{expected}, $header_type);
+    my $expected_code = generate_expected_structure($test->{expected}, $header_type, $test->{__json_type}->{expected} // undef);
     my $canonical;
     if(defined $test->{canonical}) {
         $canonical = B::perlstring($test->{canonical}[0] // '');
@@ -375,50 +379,57 @@ CODE
 
 # Generate expected structure
 sub generate_expected_structure {
-    my ($expected, $header_type) = @_;
-    
+    my ($expected, $header_type, $type_info) = @_;
+
     return 'undef' unless defined $expected;
-    
+
     print STDERR "Generating structure for type: $header_type\n" if $debug;
     print STDERR "Expected data: " . Dumper($expected) if $debug;
-    
+
     if ($header_type eq 'dictionary') {
-        return generate_dictionary_structure($expected);
+        return generate_dictionary_structure($expected, $type_info);
     }
     elsif ($header_type eq 'list') {
-        return generate_list_structure($expected);
+        return generate_list_structure($expected, $type_info);
     }
     elsif ($header_type eq 'item' || $header_type eq 'number' || 
            $header_type eq 'string' || $header_type eq 'token' || 
            $header_type eq 'binary' || $header_type eq 'boolean'||
            $header_type eq 'date') {
-        return generate_item_structure($expected);
+        return generate_item_structure($expected, $type_info);
     }
     else {
         warn "Unknown header type: $header_type, treating as item\n";
-        return generate_item_structure($expected);
+        return generate_item_structure($expected, $type_info);
     }
 }
 
 # Generate dictionary structure
 sub generate_dictionary_structure {
-    my ($dict) = @_;
-    
+    my ($dict, $type_info) = @_;
+
     return '{}' unless ref($dict) eq 'ARRAY';
-    
+
     my @parts;
-    for my $element (@$dict) {
+    for my $idx (0 .. $#$dict) {
+        my $element = $dict->[$idx];
+        my $element_type = (ref($type_info) eq 'ARRAY') ? $type_info->[$idx] : undef;
         if (ref($element) ne 'ARRAY') {
             warn "Invalid dictionary element: " . Dumper($element) if $debug;
             next;
         }
         my ($key, $value) = @$element;
         my $safe_key = B::perlstring($key);
-        
-        my $value_code = generate_item_structure($value);
+
+        my $value_type = undef;
+        if (ref($element_type) eq 'ARRAY') {
+            $value_type = $element_type->[1];
+        }
+
+        my $value_code = generate_item_structure($value, $value_type);
         push @parts, "$safe_key => $value_code";
     }
-    
+
     if (@parts == 0) {
         return "_h()";
     }
@@ -432,15 +443,17 @@ sub generate_dictionary_structure {
 
 # Generate list structure
 sub generate_list_structure {
-    my ($list) = @_;
-    
+    my ($list, $type_info) = @_;
+
     return '[]' unless ref($list) eq 'ARRAY' && @$list;
-    
+
     my @parts;
-    for my $item (@$list) {
-        push @parts, generate_item_structure($item);
+    for my $i (0 .. $#$list) {
+        my $item = $list->[$i];
+        my $item_type = (ref($type_info) eq 'ARRAY') ? $type_info->[$i] : undef;
+        push @parts, generate_item_structure($item, $item_type);
     }
-    
+
     if (@parts == 1) {
         return "[ $parts[0] ]";
     }
@@ -451,8 +464,8 @@ sub generate_list_structure {
 
 # Generate item structure
 sub generate_item_structure {
-    my ($item) = @_;
-    
+    my ($item, $type_info) = @_;
+
     if (!defined $item) {
         return 'undef';
     }
@@ -461,17 +474,19 @@ sub generate_item_structure {
         if ($#{$item} == 1 ) {
             # Item with parameters or inner list with parameters
             my ($value, $paramsarray) = @$item;
-            my $params = make_hash_from_array($paramsarray);
-            
+            my $params_arr_type = (ref($type_info) eq 'ARRAY') ? $type_info->[1] : undef;
+            my ($params, $params_types) = make_hash_from_array($paramsarray, $params_arr_type);
+
             # If value is array, check for inner list
             if (ref($value) eq 'ARRAY') {
                 # Inner list
                 print STDERR "Inner list with params\n" if $debug;
-                my $inner_list_structure = generate_list_structure($value);
-                
+                my $inner_list_type = (ref($type_info) eq 'ARRAY') ? $type_info->[0] : undef;
+                my $inner_list_structure = generate_list_structure($value, $inner_list_type);
+
                 # If parameters exist
                 if (ref($params) eq 'HASH' && keys %$params) {
-                    return "{ _type => 'inner_list', value => $inner_list_structure, params => " . generate_params_structure($params) . " }";
+                    return "{ _type => 'inner_list', value => $inner_list_structure, params => " . generate_params_structure($params, $params_types) . " }";
                 }
                 else {
                     return "{ _type => 'inner_list', value => $inner_list_structure }";
@@ -480,16 +495,17 @@ sub generate_item_structure {
             else {
                 # Normal item with parameters
                 printf STDERR "Parameterized item: value=%s\n", Dumper($value) if $debug;
-                
-                my $base_structure = generate_bare_item_structure($value);
-                
+
+                my $value_type = (ref($type_info) eq 'ARRAY') ? $type_info->[0] : undef;
+                my $base_structure = generate_bare_item_structure($value, $value_type);
+
                 # If parameters exist
                 if (ref($params) eq 'HASH' && keys %$params) {
                     # If base_structure is hashref
                     if ($base_structure =~ /^\s*\{\s*_type\s*=>\s*'[^']+'\s*,\s*value\s*=>\s*[^}]+\s*\}\s*$/) {
                         # Insert params before closing brace
                         $base_structure =~ s/\s*\}\s*$//;
-                        $base_structure .= ", params => " . generate_params_structure($params) . " }";
+                        $base_structure .= ", params => " . generate_params_structure($params, $params_types) . " }";
                     }
                     return $base_structure;
                 }
@@ -501,14 +517,14 @@ sub generate_item_structure {
         else {
             # Treat as inner list (no params)
             print STDERR "Inner list without params\n" if $debug;
-            return "{ _type => 'inner_list', value => " . generate_list_structure($item) . " }";
+            return "{ _type => 'inner_list', value => " . generate_list_structure($item, $type_info) . " }";
         }
     }
     elsif (ref($item) eq 'HASH') {
         # Check for dictionary
         if (keys %$item && !exists $item->{'__type'}) {
             # Normal dictionary
-            return generate_dictionary_structure($item);
+            return generate_dictionary_structure($item, $type_info);
         }
         else {
             # Typed item
@@ -517,23 +533,27 @@ sub generate_item_structure {
     }
     else {
         # Scalar value
-        return generate_bare_item_structure($item);
+        return generate_bare_item_structure($item, $type_info);
     }
 }
 
 sub make_hash_from_array {
-    my ($array) = @_;
+    my ($array, $type_info_array) = @_;
     tie my %ret, 'Tie::IxHash';
+    my %ret_types;
 
     print STDERR Dumper($array) if $debug;
-    for(@$array) {
-        if (ref($_) eq 'ARRAY' && $#$_ == 1) {
-            my ($key, $value) = @$_;
+    for my $i (0 .. $#$array) {
+        my $pair = $array->[$i];
+        my $pair_type = (ref($type_info_array) eq 'ARRAY') ? $type_info_array->[$i] : undef;
+        if (ref($pair) eq 'ARRAY' && $#$pair == 1) {
+            my ($key, $value) = @$pair;
             $ret{$key} = $value;
+            $ret_types{$key} = (ref($pair_type) eq 'ARRAY') ? $pair_type->[1] : undef;
             print STDERR "Key: $key, Value: $value\n" if $debug;
         }
     }
-    return \%ret;
+    return (\%ret, \%ret_types);
 }
 
 # Generate typed item structure
@@ -561,7 +581,7 @@ sub generate_typed_item_structure {
 
 # Generate bare item structure
 sub generate_bare_item_structure {
-    my ($item) = @_;
+    my ($item, $type_info) = @_;
     
     if (!defined $item) {
         return 'undef';
@@ -626,7 +646,26 @@ sub generate_bare_item_structure {
         }
     }
     else {
-        # Guess scalar value type
+        # If type info from JSON decoder is provided, prefer it
+        if (defined $type_info) {
+            # JSON_TYPE_* constants are imported from Cpanel::JSON::XS::Type
+            if (!ref($type_info) && $type_info == Cpanel::JSON::XS::Type::JSON_TYPE_STRING()) {
+                my $safe_value = B::perlstring($item);
+                return "{ _type => 'string', value => $safe_value }";
+            }
+            elsif (!ref($type_info) && $type_info == Cpanel::JSON::XS::Type::JSON_TYPE_INT()) {
+                return "{ _type => 'integer', value => $item }";
+            }
+            elsif (!ref($type_info) && $type_info == Cpanel::JSON::XS::Type::JSON_TYPE_FLOAT()) {
+                return "{ _type => 'decimal', value => $item }";
+            }
+            elsif (!ref($type_info) && $type_info == Cpanel::JSON::XS::Type::JSON_TYPE_BOOL()) {
+                return "{ _type => 'boolean', value => " . ($item ? 1 : 0) . " }";
+            }
+            # Fallback: if type_info is an ARRAY or complex structure, ignore here
+        }
+
+        # No type info or unknown: fall back to heuristic on textual form
         if ($item =~ /^-?\d+$/ && $item !~ /^-?0\d/) {
             return "{ _type => 'integer', value => $item }";
         }
@@ -640,7 +679,6 @@ sub generate_bare_item_structure {
             return "{ _type => 'boolean', value => 0 }";
         }
         else {
-            # Treat as string
             my $safe_value = B::perlstring($item);
             return "{ _type => 'string', value => $safe_value }";
         }
@@ -649,15 +687,16 @@ sub generate_bare_item_structure {
 
 # Generate parameter structure
 sub generate_params_structure {
-    my ($params) = @_;
-    
+    my ($params, $types) = @_;
+
     return '{}' unless ref($params) eq 'HASH' && keys %$params;
-    
+
     my @parts;
     for my $key (keys %$params) {
         my $safe_key = B::perlstring($key);
-        push @parts, "$safe_key => " . generate_bare_item_structure($params->{$key});
+        my $key_type = (ref($types) eq 'HASH') ? $types->{$key} : undef;
+        push @parts, "$safe_key => " . generate_bare_item_structure($params->{$key}, $key_type);
     }
-    
+
     return "_h( " . join(", ", @parts) . " )";
 }
